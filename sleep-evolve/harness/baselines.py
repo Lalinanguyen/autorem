@@ -40,6 +40,15 @@ Arms 2-5 run NREM only (timed_depth=nrem: no REM, no forget tier, scheduler not 
                   the control can actually use its extra evaluations (a judgment call: the strongest
                   control). Reads the source log like fixed_matched does.
 
+Qwen + LoRA track (track "qwen_lora": open-weights agent on vLLM, configs/lora_qwen.yaml; NOT comparable to
+the API-model arms, it has its own controls). These arms require `gpu_track` in the config (Modal GPU
+cost pre-flight) and fail the drift check without it:
+  qwen_no_sleep   NoSleep on the open-weights model (same-model, no-memory control)
+  qwen_dream      FullSleep gating=fatigue + REM dreaming + validation, NO LoRA (same-model, no-LoRA control)
+  qwen_dream_lora qwen_dream + lora_train: sleep trains a LoRA adapter on validated discoveries and
+                  hot-swaps it in after a winning A/B (sleep/lora.py). Its only declared difference from
+                  qwen_dream is `lora_train`; the `lora:` settings are shared (identical in every arm).
+
 "Sleep count" for matching = LLM sleeps (depth nrem or nrem_rem) in the fatigue arm's log; its
 code-only forgets are not counted (they are reported separately in the metrics).
 
@@ -97,11 +106,12 @@ class ArmSpec:
     declared: frozenset = frozenset()             # policy params this arm may set
     matched: str | None = None                    # "even" | "random" | "evals": schedule from the fatigue arm
     role: str = ""
+    track: str | None = None                      # "qwen_lora": open-weights track, needs cfg.gpu_track
 
 
-def _spec(name, policy, params=None, matched=None, role="", extra=()):
+def _spec(name, policy, params=None, matched=None, role="", extra=(), track=None):
     params = dict(params or {})
-    return ArmSpec(name, policy, params, frozenset(params) | frozenset(extra), matched, role)
+    return ArmSpec(name, policy, params, frozenset(params) | frozenset(extra), matched, role, track)
 
 
 ARM_SPECS: dict[str, ArmSpec] = {s.name: s for s in (
@@ -133,7 +143,17 @@ ARM_SPECS: dict[str, ArmSpec] = {s.name: s for s in (
           {"gating": "fatigue", "dream": True, "dream_validate": True},
           extra=("memory_path",), role="dream + validation; memory persists across "
           "runs via memory_path so validated discoveries accumulate for offline distillation"),
+    # Qwen + LoRA track (open-weights agent on vLLM; separate experiment with its own controls)
+    _spec("qwen_no_sleep", "no_sleep", role="Qwen track control: no memory, no consolidation, no LoRA",
+          track="qwen_lora"),
+    _spec("qwen_dream", "full_sleep", {"gating": "fatigue", "dream": True, "dream_validate": True},
+          role="Qwen track same-model no-LoRA control: NREM + REM dreaming + A/B validation", track="qwen_lora"),
+    _spec("qwen_dream_lora", "full_sleep",
+          {"gating": "fatigue", "dream": True, "dream_validate": True, "lora_train": True},
+          role="qwen_dream + in-run LoRA training on validated discoveries, A/B-gated hot swap",
+          track="qwen_lora"),
 )}
+QWEN_LORA_ARMS = ("qwen_no_sleep", "qwen_dream", "qwen_dream_lora")
 
 DEFAULT_ARMS = ("no_sleep", "fixed_letta", "fixed_sparse", "fixed_matched", "random_matched", "fatigue",
                 "sleep_lite")
@@ -305,6 +325,12 @@ def drift_problems(suite: Suite, cfgs: Iterable[RunConfig]) -> list[str]:
         spec = ARM_SPECS[arm]
         if cfg.sleep_policy != spec.policy:
             problems.append(f"{arm}: sleep_policy {cfg.sleep_policy!r} != declared {spec.policy!r}")
+        if spec.track == "qwen_lora" and cfg.gpu_track is None:
+            problems.append(f"{arm}: Qwen + LoRA track arm needs `gpu_track` in the config (Modal GPU cost "
+                            "pre-flight); see configs/lora_qwen.yaml")
+        if not spec.params.get("lora_train") and cfg.sleep_policy != "no_sleep"                 and cfg.policy_params.get("lora_train"):
+            problems.append(f"{arm}: lora_train is on but {arm} does not declare it (only qwen_dream_lora trains; "
+                            "keep the shared full_sleep settings at lora_train: false)")
         if cfg.awake_tags is not True:
             problems.append(f"{arm}: awake_tags must be true in every arm (fatigue calibration needs EXPECTED_SCORE)")
         allowed = {f"sleep.{k}" for k in spec.declared} | set(PAIR_KEYS)
@@ -515,7 +541,7 @@ def add_matching_to_summary(run_dir: str | Path, info: dict) -> None:
 
 
 __all__ = [
-    "ARM_SPECS", "DEFAULT_ARMS", "ArmSpec", "BaselinesSection", "ConfigDriftError", "Job", "MatchingConfig", "Suite",
+    "ARM_SPECS", "DEFAULT_ARMS", "QWEN_LORA_ARMS", "ArmSpec", "BaselinesSection", "ConfigDriftError", "Job", "MatchingConfig", "Suite",
     "add_matching_to_summary", "attach_schedule", "check_drift", "config_view", "drift_problems", "effective_context_cap",
     "even_schedule", "is_suite_file", "load_suite", "make_suite", "matched_source", "plan_suite", "random_schedule",
     "resolve_arm", "schedule_for", "sleep_eval_schedule",

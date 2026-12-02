@@ -50,6 +50,20 @@ class ServeConfig(BaseModel):
     max_model_len: int = 32768
 
 
+class GpuTrackConfig(BaseModel):
+    """Modal GPU cost inputs of the Qwen + LoRA track (harness/cost.py gpu_preflight_estimate).
+
+    Present (non-null) only in open-weights configs (configs/lora_qwen.yaml). Serving uses
+    `serve.gpu`; trainings per run come from the LoRA block of arms with `lora_train: true`."""
+
+    model_config = {"extra": "forbid"}
+
+    serve_hours_per_run: float = Field(1.0, gt=0, description="vLLM GPU hours billed per run (conservative)")
+    serve_idle_hours: float = Field(0.25, ge=0, description="idle tail once per launch (modal_vllm scaledown_window)")
+    train_gpu: str = Field("L40S:1", description="Modal GPU of infra/modal_train.py (TRAIN_GPU)")
+    train_minutes_per_training: float = Field(15.0, gt=0, description="billed minutes per LoRA job incl. cold start")
+
+
 class MetricsConfig(BaseModel):
     """Per-run summary metrics (harness/metrics.py), written to summary.json["metrics"]."""
 
@@ -110,6 +124,9 @@ class RunConfig(BaseModel):
         default_factory=dict, description="USD per 1M tokens per model, over harness/cost.py DEFAULT_PRICES")
     max_dollars: float | None = Field(
         None, ge=0, description="run_matrix pre-flight cap on the conservative cost estimate (CLI --max-dollars wins)")
+    gpu_track: GpuTrackConfig | None = Field(
+        None, description="Qwen + LoRA track only: Modal GPU serving/training cost inputs for the pre-flight; "
+                          "null for API-model configs")
     max_evaluations: int | None = Field(
         None, gt=0, description="shared cap on evaluator calls (agent steps + replays + sandbox evals); "
                                 "None = uncapped. The eval-matched counterpart of total_token_budget")

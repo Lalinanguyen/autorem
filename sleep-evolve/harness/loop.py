@@ -19,6 +19,14 @@ Optional policy hooks (called only if the policy defines them; NoSleep/Summarize
   last_depth                   depth the policy actually ran in sleep() ("forget" | "nrem" |
                                "nrem_rem" | "none"); missing -> fatigue.offline_default_depth
   select_recent(recent, step)  filters/slims the last-K step records shown to the agent
+  bind_agent(llm=, propose=, run_id=)   once, before step 0 (FullSleep with lora_train, sleep/lora.py):
+                               the agent's base LLMClient and propose(client, parent_record, block) ->
+                               program code, which builds the SAME agent prompt as a step (no recent
+                               steps) and calls client.complete(role="sleep") for the LoRA A/B
+  agent_model                  read after every sleep: None = the base model, else an adapter id; agent
+                               calls then go through llm.with_model(agent_model) (same Budget). Policies
+                               without it (every pre-LoRA arm) always use `llm` unchanged
+  lora_summary()               dict -> summary.metrics["lora"] (only when it returns one)
 
 Fatigue (harness/fatigue.py) is measured here for EVERY arm, no_sleep included: each step
 record is fed to the FatigueMonitor, the policy decides, the loop tells the monitor what
@@ -270,7 +278,23 @@ def run(
     observe = getattr(policy, "observe", None)
     if callable(getattr(policy, "bind", None)):
         policy.bind(evaluator=evaluator.tagged("sleep"))  # replay evals count separately
+    agent_llm = llm  # switched only by a policy's agent_model (a promoted LoRA adapter)
     side_infos: dict[str, dict] = {}  # program id -> side_info, shown for the sampled parent
+
+    def propose(client: LLMClient, parent_rec: dict, memory_block: str) -> str | None:
+        """One agent-format proposal from `client` on `parent_rec` (sleep-time A/B; role "sleep")."""
+        valid = bool(parent_rec.get("valid"))
+        parent = Program(parent_rec.get("program_id") or "p?", parent_rec.get("program") or "",
+                         parent_rec["score"] if valid else INVALID_SCORE, valid, parent_rec.get("parent_id"),
+                         int(parent_rec.get("step") or 0))
+        msgs, ctx = agent_context(evaluator.description, memory_block, [], parent, cap=context_cap,
+                                  awake_tags=awake_tags, parent_side_info=side_infos.get(parent.id),
+                                  edit_mode=cfg.edit_mode)
+        resp = client.complete(msgs, role="sleep", max_tokens=cfg.max_completion_tokens)
+        return decide_edit(resp.text, parent.code, cfg.edit_mode, diffs_forbidden=ctx["diffs_forbidden"]).code or None
+
+    if callable(getattr(policy, "bind_agent", None)):
+        policy.bind_agent(llm=llm, propose=propose, run_id=run_id)
     monitor = FatigueMonitor(cfg.fatigue, best_known=evaluator.best_known, total_budget=budget.total_tokens)
     set_fatigue = getattr(policy, "set_fatigue", None) if cfg.fatigue.enabled else None
     select_recent = getattr(policy, "select_recent", None)
@@ -358,7 +382,7 @@ def run(
                                       awake_tags=awake_tags, parent_side_info=side_infos.get(parent.id),
                                       edit_mode=cfg.edit_mode)
         try:
-            resp = llm.complete(messages, role="agent", max_tokens=cfg.max_completion_tokens)
+            resp = agent_llm.complete(messages, role="agent", max_tokens=cfg.max_completion_tokens)
         except BudgetExhausted:
             stop_reason = "budget_exhausted"
             break
@@ -390,6 +414,8 @@ def run(
         })
         rec = record(step, Program(f"p{step}", code or "", result.score if result.valid else INVALID_SCORE,
                                    result.valid, parent.id, step), result, awake, ctx["tokens"], edit_fields)
+        if agent_llm is not llm:  # LoRA track: the step was proposed by a promoted adapter
+            rec["details"]["agent_model"] = agent_llm.model
         steps_done = step
 
         if set_fatigue is not None:
@@ -419,6 +445,8 @@ def run(
                 commit_step(rec)
                 stop_reason = "eval_limit"
                 break
+            want_model = getattr(policy, "agent_model", None)
+            agent_llm = llm.with_model(want_model) if want_model else llm
             depth = getattr(policy, "last_depth", None)
             monitor.on_sleep(default_depth if depth is None else depth)
             commit_step(rec)
@@ -491,6 +519,10 @@ def run(
             edit_mode=cfg.edit_mode)
     except Exception as e:  # pragma: no cover - defensive
         summary["metrics"] = {"error": f"{type(e).__name__}: {e}"}
+    lora_summary = getattr(policy, "lora_summary", None)
+    lora = lora_summary() if callable(lora_summary) else None
+    if lora is not None and isinstance(summary.get("metrics"), dict):
+        summary["metrics"]["lora"] = lora
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if billing_error is not None:
         raise billing_error

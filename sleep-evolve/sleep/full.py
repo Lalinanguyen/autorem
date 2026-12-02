@@ -30,6 +30,12 @@ With `memory_path` set, the store is loaded at construction and saved after ever
 validated discoveries persist across runs and problems (cross-run memory for the dream-ladder's
 distillation arm; a shared file is last-write-wins — not for parallel runs).
 
+Qwen + LoRA track (`lora_train: true`, settings in the `lora:` block, sleep/lora.py): after each
+sleep the LoraLearner checks for a rollback and, at an eligible depth / cadence, trains a LoRA adapter
+on verified memory + best programs, charges its tokens to the Budget (sleep role), A/B-validates it on
+agent proposals and, only if promoted, exposes it as `agent_model` (the loop then calls the agent
+through LLMClient.with_model(adapter_id)). Off by default: no other arm is affected.
+
 Every mechanism has a flag (see DEFAULTS). All LLM calls go through llm.complete(role="sleep");
 BudgetExhausted propagates to the caller.
 
@@ -80,6 +86,7 @@ from sleep.consolidator_io import (
 )
 from sleep.dreamer import Dreamer
 from sleep.insight_validator import validate_dreams as run_dream_tests
+from sleep.lora import LoraLearner
 from sleep.memory import Edit, MemoryStore
 from sleep.program_ref import ProgramIndex, base_programs, kind_counts, render_bases
 from sleep.replay import run_replays
@@ -155,6 +162,9 @@ DEFAULTS: dict[str, Any] = {
     # waking: after a sleep of depth >= nrem
     "wake_recent_steps": 2,         # pre-sleep raw steps still shown ("the last couple"); None = keep all
     "wake_min_strength": 0.1,       # goal-relevant memory: items below this strength are not shown
+    # in-run LoRA learning (Qwen + LoRA track only; sleep/lora.py LORA_DEFAULTS for the `lora` keys)
+    "lora_train": False,
+    "lora": None,
 }
 
 GATINGS = ("fatigue", "pressure", "fixed", "schedule")
@@ -217,6 +227,7 @@ class FullSleep:
                     json.loads(Path(p["memory_path"]).read_text(encoding="utf-8")))
             except FileNotFoundError:
                 pass  # first run sharing this path starts empty
+        self.lora: LoraLearner | None = LoraLearner(p["lora"] or {}) if p["lora_train"] else None
         self.last_metrics: dict = {}
         self._last_sleep_step = -1
         self._seen: list[dict] = []  # slim copies of observed step records (for pressure)
@@ -239,6 +250,24 @@ class FullSleep:
 
     def set_fatigue(self, reading: FatigueReading) -> None:
         self.fatigue = reading
+
+    def bind_agent(self, *, llm, propose, run_id: str = "") -> None:
+        """Loop hook: the agent's base LLMClient and its proposal function (LoRA A/B only)."""
+        if self.lora is not None:
+            self.lora.bind(llm=llm, propose=propose, run_id=run_id)
+
+    @property
+    def agent_model(self) -> str | None:
+        """Model id the agent should use (a promoted adapter), or None for the base model."""
+        return self.lora.agent_model if self.lora is not None else None
+
+    def lora_summary(self) -> dict | None:
+        return self.lora.summary() if self.lora is not None else None
+
+    def _lora_step(self, task: str, history: list[dict], budget, *, depth: str, step: int) -> dict:
+        return self.lora.on_sleep(task=task, history=history, store=self.store, budget=budget,
+                                  evaluator=self.evaluator, depth=depth, step=step,
+                                  block=self.memory_section(self.max_block_tokens))
 
     def select_recent(self, recent: list[dict], step: int) -> list[dict]:
         """Recent step records as the agent should see them after forgetting / sleep."""
@@ -339,6 +368,8 @@ class FullSleep:
         planned, self._planned = self._planned, None
         if planned == SleepDepth.FORGET:
             self.forget(history, step=step)
+            if self.lora is not None:
+                self.last_metrics["lora"] = self._lora_step(task, history, budget, depth="forget", step=step)
             return self.memory_section(self.max_block_tokens)
         reason = self._reason
         if planned == SleepDepth.NREM:
@@ -360,6 +391,8 @@ class FullSleep:
         self.last_depth = depth.label
         m["sleep_depth"] = depth.label
         m["block_tokens"] = count_tokens(self.memory_section(self.max_block_tokens))
+        if self.lora is not None:
+            m["lora"] = self._lora_step(task, history, budget, depth=depth.label, step=step)
         self.last_metrics = m
         return self.memory_section(self.max_block_tokens)
 

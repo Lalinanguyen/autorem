@@ -269,6 +269,20 @@ class CheckpointRegistry:
         self._data["champion"] = rec["adapter_id"]
         self.save()
 
+    def restore(self, adapter_id: str, *, reason: str = "") -> dict:
+        """Make a registered adapter champion again (retiring the current one), regardless of evals.
+
+        For an explicit undo stack (sleep/lora.py): rollback() picks the most recently REGISTERED
+        retired adapter, which after one rollback is the adapter just rolled back from."""
+        rec = self._data["adapters"].get(adapter_id)
+        if rec is None:
+            raise KeyError(f"unknown adapter {adapter_id!r}")
+        prev = self._data["champion"]
+        if prev is not None and prev != adapter_id and prev in self._data["adapters"]:
+            self._data["adapters"][prev]["status"] = "retired"
+        self._promote(rec)
+        return {"restored": True, "champion": adapter_id, "previous": prev, "reason": reason}
+
     def champion(self) -> dict | None:
         """The current champion record, or None if nothing has ever been promoted."""
         cid = self._data["champion"]

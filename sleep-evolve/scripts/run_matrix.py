@@ -36,6 +36,12 @@ allowance) x the model's dearest per-token price is printed, and the launch is R
   - the config model has no confirmed price (pass --price-per-1m <USD per 1M tokens> to override,
     e.g. --price-per-1m 0 for a self-hosted vLLM endpoint, whose cost is GPU time);
   - LLM_MODEL (when set locally) differs from the config's `model` (the estimate would be wrong).
+Qwen + LoRA track (config with `gpu_track:`, e.g. configs/lora_qwen.yaml): self-hosted tokens are priced
+at 0 in the config, and the estimate ADDS Modal GPU dollars (harness/cost.py gpu_preflight_estimate, rates
+are marked estimates): vLLM serving (runs x serve_hours_per_run + one idle tail, at serve.gpu) plus LoRA
+training (max_trainings of each lora_train arm x train_minutes_per_training, at gpu_track.train_gpu). With
+no --max-dollars and no config max_dollars, the cap defaults to $10 for this track.
+    LLM_MODEL=Qwen/Qwen3-8B uv run python -m scripts.run_matrix --config configs/lora_qwen.yaml --estimate-only
 --estimate-only (alias --dry-run) prints the estimate and exits without running anything. The mock
 path (--mock-llm) skips the check. --problems / --seeds default to the suite's `baselines.problems` /
 `baselines.seeds`, else the config's problem_id / seed.
@@ -62,7 +68,9 @@ from harness.baselines import (  # noqa: E402
     read_history_file,
 )
 from harness.config import RunConfig, load_config  # noqa: E402
-from harness.cost import preflight_estimate, price_table  # noqa: E402
+from harness.cost import (  # noqa: E402
+    GPU_TRACK_DEFAULT_MAX_DOLLARS, gpu_preflight_estimate, preflight_estimate, price_table,
+)
 
 RUN_TIMEOUT_S = 6 * 60 * 60
 VOLUME_PATH = "/runs"
@@ -198,11 +206,22 @@ def preflight_evaluations(base: RunConfig, n_runs: int) -> dict:
 
 def preflight_check(base: RunConfig, n_runs: int, *, waves: dict | None = None, max_dollars: float | None = None,
                     price_per_1m: float | None = None, env_model: str | None = None,
-                    log: Callable[[str], None] = print) -> dict:
-    """Print the conservative estimate; raise PreflightRefused if the launch must not start."""
+                    log: Callable[[str], None] = print, cfgs: list[RunConfig] | None = None) -> dict:
+    """Print the conservative estimate; raise PreflightRefused if the launch must not start.
+
+    `cfgs` = the planned run configs (both waves); needed for the GPU part of a gpu_track config
+    (which arms train), else every run is taken to be `base`."""
     est = preflight_estimate(base, n_runs, price_table(base.prices), rate_override_per_1m=price_per_1m)
     cap, cap_src = (max_dollars, "--max-dollars") if max_dollars is not None else (base.max_dollars,
                                                                                    "config max_dollars")
+    token_cost, gpu = est["cost"], None
+    if base.gpu_track is not None:
+        gpu = gpu_preflight_estimate(list(cfgs) if cfgs is not None else [base] * n_runs, base.gpu_track,
+                                     base.serve.gpu)
+        est["gpu"], est["token_cost"] = gpu, token_cost
+        est["cost"] = None if token_cost is None or gpu["total"] is None else round(token_cost + gpu["total"], 4)
+        if cap is None:
+            cap, cap_src = GPU_TRACK_DEFAULT_MAX_DOLLARS, "gpu track default"
     pr, a = est["price_per_1m"], est["overshoot_allowance"]
     price_txt = ("no price in the table" if pr is None else
                  f"input {_money(pr['input'])}, cached input {_money(pr['cached_input'])}, output "
@@ -215,8 +234,17 @@ def preflight_check(base: RunConfig, n_runs: int, *, waves: dict | None = None, 
         f"allowance {a['total']:,} (max_completion_tokens {a['max_completion_tokens']:,} + prompt allowance "
         f"{a['prompt_allowance']:,})")
     log(f"  rate            {_money(est['rate_per_1m'])} per 1M tokens ({est['rate_source'] or 'no price'})")
-    log(f"  estimate        {_money(est['cost'])} = {est['runs']} x {est['per_run_tokens']:,} tokens x "
-        f"{_money(est['rate_per_1m'])} / 1M")
+    log(f"  {'token estimate  ' if gpu else 'estimate        '}{_money(token_cost)} = {est['runs']} x "
+        f"{est['per_run_tokens']:,} tokens x {_money(est['rate_per_1m'])} / 1M")
+    if gpu is not None:
+        t = base.gpu_track
+        log(f"  GPU serving     {_money(gpu['serving'])} = ({est['runs']} runs x {t.serve_hours_per_run:g} h + idle "
+            f"{t.serve_idle_hours:g} h) x {_money(gpu['serve_rate_per_hour'])}/h on {gpu['serve_gpu']} (ESTIMATED rate)")
+        log(f"  GPU training    {_money(gpu['training'])} = {gpu['trainings_max']} trainings max x "
+            f"{t.train_minutes_per_training:g} min x {_money(gpu['train_rate_per_hour'])}/h on {gpu['train_gpu']} "
+            f"(ESTIMATED rate)")
+        log(f"  GPU rates       {gpu['rates_checked']}; {gpu['rates_source']}")
+        log(f"  estimate        {_money(est['cost'])} = tokens {_money(token_cost)} + GPU {_money(gpu['total'])}")
     log(f"  cap             {_money(cap)} ({cap_src})")
     est["evaluations"] = evals_info = preflight_evaluations(base, n_runs)
     log(f"  evaluations     information only (the dollar estimate is token-based): per run agent steps <= "
@@ -225,7 +253,10 @@ def preflight_check(base: RunConfig, n_runs: int, *, waves: dict | None = None, 
         f"{'uncapped' if evals_info['max_evaluations'] is None else format(evals_info['max_evaluations'], ',')}"
         + ("" if evals_info["total_cap"] is None else f" (all runs <= {evals_info['total_cap']:,})"))
     reasons = []
-    if est["cost"] is None:
+    if gpu is not None and gpu["total"] is None:
+        reasons.append(f"no GPU rate estimate for serve gpu {gpu['serve_gpu']!r} or train gpu {gpu['train_gpu']!r} "
+                       "(harness/cost.py GPU_HOURLY_USD)")
+    if token_cost is None:
         reasons.append(f"no confirmed price for model {est['model']!r}: add it to the config's `prices:` "
                        "or pass --price-per-1m")
     if cap is None:
@@ -255,6 +286,11 @@ def plan_launch(config: str, problems: list[int], seeds: list[int], policies: li
     base = load_config(config)
     cfgs = build_matrix(base, problems, policies, seeds)
     return "matrix", base, None, cfgs, {1: len(cfgs)}
+
+
+def planned_cfgs(mode: str, planned: list) -> list[RunConfig]:
+    """RunConfigs of a plan_launch result (suite jobs or plain matrix configs)."""
+    return [j.cfg for j in planned] if mode == "suite" else list(planned)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -323,7 +359,7 @@ def main(config: str, problems: str = "", seeds: str = "", policies: str = "", a
     try:
         preflight_check(base, len(planned), waves=waves, max_dollars=max_dollars if max_dollars >= 0 else None,
                         price_per_1m=price_per_1m if price_per_1m >= 0 else None,
-                        env_model=os.environ.get("LLM_MODEL"))
+                        env_model=os.environ.get("LLM_MODEL"), cfgs=planned_cfgs(mode, planned))
     except PreflightRefused:
         raise SystemExit(2)
     if estimate_only:
@@ -379,7 +415,8 @@ def _local(argv: list[str] | None = None) -> None:
     else:
         try:
             preflight_check(base, len(planned), waves=waves, max_dollars=args.max_dollars,
-                            price_per_1m=args.price_per_1m, env_model=os.environ.get("LLM_MODEL"))
+                            price_per_1m=args.price_per_1m, env_model=os.environ.get("LLM_MODEL"),
+                            cfgs=planned_cfgs(mode, planned))
         except PreflightRefused:
             raise SystemExit(2)
     if args.estimate_only:

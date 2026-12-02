@@ -60,7 +60,8 @@ Each run writes `runs/<run_id>/history.jsonl`, `summary.json` and `best_program.
 | `sleep/trainer.py`, `infra/modal_train.py` | parametric learning: collect training examples from validated discoveries, LoRA spec, Modal GPU job, checkpoint registry with promote-only-if-better |
 | `harness/evals.py` | `EvalBudget` + `CountingEvaluator`: every evaluator call (steps, replays, dream tests) counted by role; optional shared `max_evaluations` |
 | `infra/modal_eval.py` | evaluators on Modal CPU; `ModalEvaluator` |
-| `infra/modal_vllm.py` | vLLM OpenAI-compatible server on Modal (model from `serve:` in config) |
+| `infra/modal_vllm.py` | vLLM OpenAI-compatible server on Modal (model from `serve:` in config); `SERVE_RUNTIME_LORA=1` for runtime adapter loading |
+| `sleep/lora.py`, `llm/vllm_lora.py` | Qwen + LoRA track: in-run LoRA training, A/B-gated hot swap, rollback; vLLM runtime adapter load/unload |
 | `scripts/run_one.py`, `scripts/run_matrix.py` | single run; problems × policies × seeds fan-out |
 
 ### Design decisions worth knowing
@@ -159,3 +160,70 @@ improvement and keeps rollback history. `infra/modal_vllm.py` serves a promoted 
 `SERVE_LORA=<adapter_id>` (vLLM `--enable-lora`); the base model stays reachable at its own
 name for champion/challenger runs. Inference APIs never change weights — this pipeline is the
 only weight-update path.
+
+## Qwen + LoRA track (`configs/lora_qwen.yaml`)
+
+A separate experiment, **not comparable to the gpt-5 runs**: the agent is an open-weights model
+(Qwen3-8B) served by vLLM on Modal, and sleep periodically trains a LoRA adapter on the run's own
+validated discoveries, then hot-swaps it in for later agent steps. Arms (`harness/baselines.py`):
+`qwen_no_sleep` (same model, no memory), `qwen_dream` (same model and sleep, **no LoRA**: the
+control for the LoRA arm) and `qwen_dream_lora` (`qwen_dream` + `lora_train: true`; the drift check
+asserts this is its only difference). These arms require `gpu_track:` in the config, and
+`lora_train` is refused in any arm that does not declare it.
+
+One training event (`sleep/lora.py`, FullSleep `lora_train: true` + the shared `lora:` block), at
+an eligible sleep depth (`train_on`), cadence (`every_k_sleeps`, `min_steps_between`) and at most
+`max_trainings` per run:
+1. collect SFT examples from verified memory (dream-derived included) and the best distinct valid
+   programs (`sleep/trainer.py collect_examples`); fewer than `min_examples` -> skipped;
+2. charge-check the budget (below), launch through the `LoraTrainer` protocol
+   (`ModalLoraTrainer`: `infra/modal_train.py`'s `train` looked up by name, then a runtime load into
+   vLLM; `MockLoraTrainer` offline);
+3. register the adapter in a `CheckpointRegistry` (the base model is registered first, so rollback
+   can always return to it);
+4. validate with a small paired A/B: for `ab_pairs` parents, the current agent model and the
+   candidate each propose one program from the exact agent prompt (no recent steps), through
+   `LLMClient` with role `sleep`; both are evaluated through the sleep-tagged evaluator, so the
+   evals count in the `EvalBudget` under the sleep role;
+5. promote through `CheckpointRegistry.promote_if_better` on the A/B win rates (default: wins >
+   losses). Only a promoted adapter changes the agent: the loop reads the policy's `agent_model`
+   after each sleep and calls the agent through `LLMClient.with_model(adapter_id)` (vLLM serves an
+   adapter under its id). A rejected adapter is unloaded.
+
+Rollback: `rollback_window` agent steps after a promotion, a drop of more than
+`rollback_valid_drop` in the valid-program rate (vs the window before) restores the previous
+champion, ultimately the base model (explicit champion stack + `CheckpointRegistry.restore`).
+Every event is logged in the sleep line's `details.lora` (history.jsonl); `summary.metrics.lora`
+has per-run totals: trainings, promotions, rejections, rollbacks, train_examples, train_tokens,
+gpu_seconds, est_dollars, A/B pairs and evals, the final agent model, and all events (including
+one cut short by BudgetExhausted, which never reaches a sleep line).
+
+**Budget accounting.** Training is not an LLM call, so it never goes through `LLMClient`; it is
+charged with `Budget.check_training` / `Budget.charge_training`, which mirror the LLM rules:
+before the job, BudgetExhausted if nothing remains (and the job is skipped when its tokens do not
+fit in `remaining - min_budget_tokens`); after it, the tokens are added to the **sleep** role's
+total, and an overshoot is recorded and raises BudgetExhausted, discarding the adapter. Tokens =
+(tokens of every message of every example + `message_overhead_tokens` per message) x epochs,
+counted with the harness's proxy counter (`count_tokens`, ceil(utf8 bytes / 3)), which over-counts
+Qwen's tokenizer on code (conservative); a trainer that reports an exact `train_tokens` is charged
+that instead. So the LoRA arm pays for its training out of the same matched token budget as its
+agent and sleep calls. Training tokens stay out of the API usage ledger (`Budget.calls`,
+`usage_breakdown`, which is what gets priced) and appear as `training_tokens` / `training_runs`
+in `summary.budget` (only for runs that trained). GPU seconds and estimated dollars
+(`harness/cost.py GPU_HOURLY_USD`, marked estimates) are recorded separately, never as tokens.
+
+**Runtime adapter loading.** `SERVE_RUNTIME_LORA=1 uv run modal deploy infra/modal_vllm.py`
+starts vLLM with `--enable-lora` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`; `llm/vllm_lora.py`
+posts to `/v1/load_lora_adapter` (`/adapters/<id>`) and `/v1/unload_lora_adapter`, no redeploy.
+The container reloads the adapters volume every `SERVE_LORA_RELOAD_S` (default 30) so newly
+committed adapters become visible (the loader retries meanwhile), and is pinned to one container,
+because runtime-loaded adapters live in a single vLLM process.
+
+**Cost pre-flight.** Self-hosted tokens are priced at 0 in the config; `scripts/run_matrix.py`
+adds Modal GPU dollars: serving (runs x `serve_hours_per_run` + one idle tail, at `serve.gpu`) plus
+training (`max_trainings` of each `lora_train` arm x `train_minutes_per_training`, at
+`gpu_track.train_gpu`). With no other cap, this track's cap is $10.
+
+```bash
+LLM_MODEL=Qwen/Qwen3-8B uv run python -m scripts.run_matrix --config configs/lora_qwen.yaml --estimate-only
+```

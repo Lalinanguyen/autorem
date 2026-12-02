@@ -5796,3 +5796,400 @@ def test_distill_registry_lifecycle_cli(tmp_path):
         distill_main(["--rollback", "--registry", reg])
     except Exception:
         pass  # rollback semantics (raise vs no-op) belong to CheckpointRegistry's tests
+
+
+# ==============================================================================================
+# Section 20 · Qwen + LoRA track: in-run LoRA training, budget charge, arms, GPU pre-flight
+# ==============================================================================================
+
+from harness.cost import GPU_HOURLY_USD, gpu_dollars, gpu_rate_per_hour  # noqa: E402
+from harness.edits import extract_program  # noqa: E402
+from harness.evals import CountingEvaluator, EvalBudget  # noqa: E402
+from llm.vllm_lora import AdapterLoadError, VLLMAdapterLoader, server_root  # noqa: E402
+from sleep.lora import LORA_DEFAULTS, LoraLearner, MockLoraTrainer, training_tokens  # noqa: E402
+from sleep.trainer import collect_examples  # noqa: E402
+
+LORA_CONFIG = ROOT / "configs" / "lora_qwen.yaml"
+QWEN = "Qwen/Qwen3-8B"
+_SLEEP_MARKERS = ("sleep-phase consolidator", "rem-phase dreamer", "memory schemas", "consolidat")
+
+
+class _LoraTransport:
+    """Mock transport that behaves differently per served model id (base vs adapters).
+
+    Agent-format prompts: model k-th in order of first use (base = 0) proposes 5 x (0.7 - 0.2/(k+1)),
+    so every newer adapter is strictly better than the model before it; with bad_adapters, any
+    non-base model replies without code (invalid). Sleep prompts go to `inner` (a MockTransport)
+    when given. Fixed usage 60 + 40 per call."""
+
+    def __init__(self, model: str = QWEN, shared: dict | None = None, *, bad_adapters: bool = False, inner=None):
+        self.model = model
+        self.s = shared if shared is not None else {"order": [QWEN], "log": [], "bad": bad_adapters, "inner": inner}
+
+    def __call__(self, messages, max_tokens):
+        system = messages[0]["content"].lower()
+        if self.s["inner"] is not None and any(k in system for k in _SLEEP_MARKERS):
+            self.s["log"].append((self.model, "sleep"))
+            return self.s["inner"](messages, max_tokens)
+        self.s["log"].append((self.model, "agent"))
+        if self.model != QWEN and self.s["bad"]:
+            return LLMResponse("I would rather not write code.", 60, 40)
+        if self.model not in self.s["order"]:
+            self.s["order"].append(self.model)
+        v = round(0.7 - 0.2 / (self.s["order"].index(self.model) + 1), 4)
+        return LLMResponse(f"```python\ndef construct():\n    return [{v}, {v}, {v}, {v}, {v}]\n```", 60, 40)
+
+    def with_model(self, model):
+        return _LoraTransport(model, self.s)
+
+
+def _lora_hist(n: int = 6, valid: bool = True, start: int = 0) -> list[dict]:
+    out = []
+    for s in range(start, start + n):
+        v = round(0.3 + 0.01 * s, 4)
+        out.append({"event": "step", "step": s, "program_id": f"p{s}", "parent_id": None, "valid": valid,
+                    "score": 1.0 - (v - 0.7) ** 2 if valid else None, "error": None if valid else "bad",
+                    "program": f"def construct():\n    return [{v}, {v}, {v}, {v}, {v}]\n"})
+    return out
+
+
+def _unit_propose(client, parent, block):
+    r = client.complete([{"role": "system", "content": "You are an expert research engineer."},
+                         {"role": "user", "content": parent["program"]}], role="sleep", max_tokens=100)
+    return extract_program(r.text)
+
+
+def _learner(total=100_000, bad=False, trainer=None, **lora):
+    budget = Budget(total)
+    transport = _LoraTransport(bad_adapters=bad)
+    llm = LLMClient(budget, transport, sleep_fn=lambda s: None)
+    lr = LoraLearner({"min_budget_tokens": 0, "min_steps_between": 0, "train_on": ["nrem", "nrem_rem", "forget"],
+                      "max_trainings": 5, **lora}, trainer=trainer or MockLoraTrainer(gpu_seconds=60.0))
+    lr.bind(llm=llm, propose=_unit_propose, run_id="test")
+    evals = EvalBudget(None)
+    ev = CountingEvaluator(TextEvaluator(), evals, role="sleep")
+    return lr, budget, evals, ev, transport
+
+
+def _sleep_once(lr, budget, ev, hist, step, depth="nrem", store=None):
+    return lr.on_sleep(task="t", history=hist, store=store or MemoryStore(), budget=budget, evaluator=ev,
+                       depth=depth, step=step)
+
+
+def test_budget_charge_training_mirrors_budget_semantics():
+    b = Budget(1000)
+    b.charge("agent", 100, 50)
+    before = b.usage_breakdown()
+    assert "training_tokens" not in b.snapshot()  # runs that never train keep the old snapshot shape
+    b.check_training(300)
+    b.charge_training(300, meta={"adapter_id": "a"})
+    assert b.sleep_tokens == 300 and b.sleep_calls == 0 and b.used == 450 and b.remaining == 550
+    assert b.usage_breakdown() == before  # API usage ledger untouched: training is not an LLM call
+    snap = b.snapshot()
+    assert snap["training_tokens"] == 300 and snap["training_runs"] == 1 and b.training[0]["adapter_id"] == "a"
+    with pytest.raises(ValueError):
+        b.charge_training(-1)
+    with pytest.raises(ValueError):
+        b.charge_training(1, role="gpu")
+    with pytest.raises(BudgetExhausted):  # overshoot: recorded, then raised (adapter discarded)
+        b.charge_training(600)
+    assert b.overshoot == 50 and b.discarded_calls == 1 and b.training_tokens == 900
+    with pytest.raises(BudgetExhausted):
+        b.check_training(1)
+
+
+def test_lora_skips_training_with_too_few_examples():
+    lr, budget, evals, ev, _ = _learner(min_examples=4)
+    out = _sleep_once(lr, budget, ev, _lora_hist(2), step=2)
+    assert out["events"][0]["outcome"] == "skipped" and out["events"][0]["reason"] == "too_few_examples"
+    assert lr.trainer.specs == [] and budget.used == 0 and evals.used == 0
+    s = lr.summary()
+    assert s["trainings"] == 0 and s["skipped"] == {"too_few_examples": 1} and s["training_attempts"] == 0
+
+
+def test_lora_promotes_an_adapter_that_wins_the_ab_and_charges_its_tokens():
+    lr, budget, evals, ev, transport = _learner(ab_pairs=2)
+    hist = _lora_hist(6)
+    store = MemoryStore()
+    examples = collect_examples("t", store, hist, max_examples=32, best_k=5)
+    expected_tokens = training_tokens(examples, 1)
+    out = _sleep_once(lr, budget, ev, hist, step=5, store=store)
+    e = out["events"][0]
+    aid = e["adapter_id"]
+    assert e["outcome"] == "promoted" and lr.agent_model == aid and out["adapter_active"]
+    assert e["ab"]["wins"] == 2 and e["ab"]["losses"] == 0 and e["ab"]["control"] == QWEN
+    assert e["train_tokens"] == expected_tokens == budget.training_tokens
+    assert budget.sleep_tokens == expected_tokens + 4 * 100 and budget.sleep_calls == 4  # 2 pairs x 2 calls
+    assert budget.agent_calls == 0
+    assert evals.sleep_evals == 4 and e["ab"]["evaluations"] == 4  # A/B evals charged to the EvalBudget
+    assert lr.trainer.published == [aid] and lr.trainer.specs[0]["lora_rank"] == LORA_DEFAULTS["lora_rank"]
+    assert (QWEN, "agent") in transport.s["log"] and (aid, "agent") in transport.s["log"]
+    reg = lr.registry.load()
+    assert reg["champion"] == aid and reg["adapters"][QWEN]["status"] == "retired"
+    s = lr.summary()
+    assert s["promotions"] == 1 and s["trainings"] == 1 and s["train_examples"] == len(examples)
+    assert s["gpu_seconds"] == 60.0 and s["est_dollars"] == pytest.approx(60 / 3600 * GPU_HOURLY_USD["L40S"])
+    assert json.loads(json.dumps(out)) == out  # JSONL-safe (no inf)
+
+
+def test_lora_rejects_an_adapter_that_loses_the_ab_and_keeps_the_base_model():
+    lr, budget, evals, ev, _ = _learner(bad=True)
+    out = _sleep_once(lr, budget, ev, _lora_hist(6), step=5)
+    e = out["events"][0]
+    assert e["outcome"] == "rejected" and e["ab"]["losses"] == 2 and e["ab"]["wins"] == 0
+    assert lr.agent_model is None and out["agent_model"] == QWEN and not out["adapter_active"]
+    assert lr.trainer.unloaded == [e["adapter_id"]]
+    assert budget.training_tokens == e["train_tokens"] > 0  # a rejected training is still paid for
+    assert lr.summary()["rejections"] == 1 and lr.summary()["promotions"] == 0
+
+
+def test_lora_rolls_back_on_a_valid_rate_drop_and_on_demand():
+    lr, budget, evals, ev, _ = _learner(rollback_window=3, rollback_valid_drop=0.3)
+    hist = _lora_hist(6)
+    _sleep_once(lr, budget, ev, hist, step=5)
+    a1 = lr.agent_model
+    assert a1 is not None
+    # three agent steps on the adapter, all invalid: valid rate 1.0 -> 0.0
+    hist += _lora_hist(3, valid=False, start=6)
+    out = _sleep_once(lr, budget, ev, hist, step=8, depth="forget_never")  # not a training depth
+    rb = [e for e in out["events"] if e["event"] == "lora_rollback"]
+    assert len(rb) == 1 and rb[0]["outcome"] == "rolled_back" and rb[0]["to"] == QWEN
+    assert lr.agent_model is None and lr.registry.champion()["adapter_id"] == QWEN
+    assert a1 in lr.trainer.unloaded and lr.summary()["rollbacks"] == 1
+
+    # on demand: a1 -> a2 (a2 beats a1 in the A/B), rollback restores a1, a second one the base
+    lr2, b2, _, ev2, _ = _learner()
+    h = _lora_hist(6)
+    _sleep_once(lr2, b2, ev2, h, step=5)
+    first = lr2.agent_model
+    h += _lora_hist(2, start=6)
+    _sleep_once(lr2, b2, ev2, h, step=7)
+    second = lr2.agent_model
+    assert first and second and first != second
+    assert lr2.rollback("manual", 8)["to"] == first and lr2.agent_model == first
+    assert lr2.rollback("manual", 9)["to"] == QWEN and lr2.agent_model is None
+    assert lr2.rollback("manual", 10)["outcome"] == "noop"
+
+
+def test_lora_budget_exhausted_before_training_never_launches_a_job():
+    lr, budget, evals, ev, _ = _learner(total=500)
+    budget.charge("agent", 400, 100)  # exactly exhausted
+    with pytest.raises(BudgetExhausted):
+        _sleep_once(lr, budget, ev, _lora_hist(6), step=5)
+    assert lr.trainer.specs == [] and budget.training_tokens == 0
+
+
+def test_lora_budget_exhausted_during_training_discards_the_adapter():
+    trainer = MockLoraTrainer(gpu_seconds=30.0, train_tokens=10**6)  # job reports far more than remains
+    lr, budget, evals, ev, _ = _learner(total=50_000, trainer=trainer)
+    with pytest.raises(BudgetExhausted):
+        _sleep_once(lr, budget, ev, _lora_hist(6), step=5)
+    e = lr.events[-1]
+    assert e["outcome"] == "discarded_budget" and e["train_tokens"] == 10**6
+    assert trainer.published == [] and lr.agent_model is None
+    assert budget.overshoot > 0 and budget.training_tokens == 10**6
+    s = lr.summary()
+    assert s["trainings"] == 1 and s["gpu_seconds"] == 30.0 and s["promotions"] == 0  # the GPU was still billed
+
+
+def test_lora_skips_a_job_that_does_not_fit_the_remaining_budget():
+    lr, budget, evals, ev, _ = _learner(total=1000, min_budget_tokens=900)  # the job needs > 100 tokens
+    out = _sleep_once(lr, budget, ev, _lora_hist(6), step=5)
+    assert out["events"][0]["train_tokens_est"] > 100
+    assert out["events"][0]["reason"] == "low_budget" and budget.used == 0 and lr.trainer.specs == []
+
+
+def test_lora_cadence_caps_and_failed_jobs():
+    lr, budget, evals, ev, _ = _learner(train_on=["nrem_rem"], max_trainings=1, min_steps_between=10)
+    assert _sleep_once(lr, budget, ev, _lora_hist(6), step=5, depth="nrem")["events"] == []  # depth not eligible
+    _sleep_once(lr, budget, ev, _lora_hist(6), step=5, depth="nrem_rem")
+    assert _sleep_once(lr, budget, ev, _lora_hist(8), step=30, depth="nrem_rem")["events"] == []  # max_trainings
+    bad = MockLoraTrainer(fail=True)
+    lr2, b2, _, ev2, _ = _learner(trainer=bad)
+    out = _sleep_once(lr2, b2, ev2, _lora_hist(6), step=5)
+    assert out["events"][0]["outcome"] == "train_failed" and b2.used == 0 and lr2.summary()["failures"] == 1
+    with pytest.raises(ValueError):
+        LoraLearner({"train_on": ["deep"]})
+    with pytest.raises(ValueError):
+        LoraLearner({"lora_ranks": 4})
+    with pytest.raises(ValueError):
+        FullSleep(lora_train=True, lora={"nope": 1})
+    assert FullSleep().lora is None and FullSleep().agent_model is None and FullSleep().lora_summary() is None
+
+
+def _lora_loop_cfg(total=12_000, **lora):
+    s = load_suite(LORA_CONFIG)
+    cfg = resolve_arm(s, "qwen_dream_lora", 0, 0)
+    fs = dict(cfg.sleep_policies["full_sleep"])
+    fs.update(gating="fixed", every_n=4, timed_depth="nrem",
+              lora={**fs["lora"], "trainer": "mock", "min_examples": 2, "min_steps_between": 4,
+                    "min_budget_tokens": 0, **lora})
+    return cfg.model_copy(update={"total_token_budget": total, "sleep_policies": {**cfg.sleep_policies,
+                                                                                  "full_sleep": fs}})
+
+
+def test_qwen_lora_arm_hot_swaps_the_promoted_adapter_in_the_loop(tmp_path):
+    cfg = _lora_loop_cfg()
+    budget = Budget(cfg.total_token_budget)
+    transport = _LoraTransport(inner=MockTransport(seed=0))
+    llm = LLMClient(budget, transport, sleep_fn=lambda s: None)
+    policy = make_policy(cfg.sleep_policy, cfg.policy_params)
+    policy.lora.trainer = MockLoraTrainer(gpu_seconds=120.0)
+    s = run(cfg, TextEvaluator(), llm, policy, out_dir=tmp_path)
+    lm = s["metrics"]["lora"]
+    assert lm["trainings"] >= 1 and lm["promotions"] >= 1
+    assert lm["train_tokens"] == budget.training_tokens == s["budget"]["training_tokens"]
+    assert s["budget"]["sleep_tokens"] >= lm["train_tokens"]
+    assert lm["est_dollars"] == pytest.approx(lm["trainings"] * 120 / 3600 * GPU_HOURLY_USD["L40S"])
+    hist = hist_of(tmp_path, s)
+    events = [e for h in hist if h.get("event") == "sleep" for e in (h["details"].get("lora") or {}).get("events", [])]
+    promoted = [e for e in events if e.get("outcome") == "promoted"]
+    assert promoted and all(e["event"] in ("lora_train", "lora_rollback") for e in events)
+    first = promoted[0]
+    later = [h for h in hist if h.get("event") == "step" and h["step"] > first["step"]]
+    assert later and all((h["details"] or {}).get("agent_model") for h in later)
+    earlier = [h for h in hist if h.get("event") == "step" and 0 < h["step"] <= first["step"]]
+    assert earlier and not any((h["details"] or {}).get("agent_model") for h in earlier)
+    agent_models = {m for m, role in transport.s["log"] if role == "agent"}
+    assert first["adapter_id"] in agent_models and QWEN in agent_models
+
+
+def test_qwen_dream_control_never_trains_or_switches_models(tmp_path):
+    s0 = load_suite(LORA_CONFIG)
+    cfg = resolve_arm(s0, "qwen_dream", 0, 0).model_copy(update={"total_token_budget": 6000})
+    budget = Budget(cfg.total_token_budget)
+    transport = _LoraTransport(inner=MockTransport(seed=0))
+    policy = make_policy(cfg.sleep_policy, cfg.policy_params)
+    assert policy.lora is None
+    s = run(cfg, TextEvaluator(), LLMClient(budget, transport, sleep_fn=lambda s: None), policy, out_dir=tmp_path)
+    assert "lora" not in s["metrics"] and "training_tokens" not in s["budget"]
+    assert {m for m, _ in transport.s["log"]} == {QWEN}
+
+
+def test_qwen_lora_suite_plans_and_passes_the_drift_check():
+    s = load_suite(LORA_CONFIG)
+    assert s.section.arms == ["qwen_no_sleep", "qwen_dream", "qwen_dream_lora"]
+    assert s.base.model == QWEN and s.base.gpu_track is not None and s.base.max_dollars == 10
+    jobs = plan_suite(s, [36], [0])
+    by = {j.arm: j.cfg for j in jobs}
+    assert set(by) == {"qwen_no_sleep", "qwen_dream", "qwen_dream_lora"} and all(j.wave == 1 for j in jobs)
+    assert by["qwen_dream_lora"].policy_params["lora_train"] is True
+    assert by["qwen_dream"].policy_params["lora_train"] is False
+    lora = by["qwen_dream_lora"].policy_params["lora"]
+    assert lora["max_trainings"] <= 2 and lora["epochs"] == 1 and lora["lora_rank"] <= 8
+    from harness.baselines import config_view
+    a, b = config_view(by["qwen_dream"]), config_view(by["qwen_dream_lora"])
+    assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"sleep.lora_train"}  # the ONLY difference
+
+
+@pytest.mark.parametrize("mutate, needle", [
+    (lambda d: d.pop("gpu_track"), "gpu_track"),
+    (lambda d: d["sleep_policies"]["full_sleep"].update(lora_train=True), "does not declare it"),
+    (lambda d: d["baselines"]["arm_params"].update(qwen_dream={"lora_train": True}), "lora_train"),
+    (lambda d: d["baselines"]["arm_params"].update(qwen_dream_lora={"lora": {"epochs": 3}}), "sleep.lora"),
+    (lambda d: d["baselines"]["overrides"].update(qwen_dream_lora={"model": "Qwen/Qwen3-14B"}), "model"),
+])
+def test_qwen_arms_drift_check_catches_violations(tmp_path, mutate, needle):
+    data = yaml.safe_load(LORA_CONFIG.read_text(encoding="utf-8"))
+    mutate(data)
+    p = tmp_path / "bad.yaml"
+    p.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ConfigDriftError, match=re.escape(needle)):
+        plan_suite(load_suite(p), [36], [0])
+
+
+@pytest.mark.parametrize("name", ["debug_openai", "pilot_openai", "baselines_openai", "dream_openai"])
+def test_openai_configs_are_unaffected_by_the_lora_track(name):
+    path = str(ROOT / "configs" / f"{name}.yaml")
+    s = load_suite(path)
+    assert s.base.gpu_track is None
+    ps, ss = rm.resolve_targets(path)
+    mode, base, _, jobs, waves = rm.plan_launch(path, ps, ss, [], [])
+    for j in jobs:
+        assert "lora_train" not in j.cfg.policy_params and "lora" not in j.cfg.policy_params
+        if j.cfg.sleep_policy == "full_sleep":
+            pol = make_policy(j.cfg.sleep_policy, j.cfg.policy_params)
+            assert pol.lora is None and pol.agent_model is None
+    n = sum(waves.values())
+    est = rm.preflight_check(base, n, waves=waves, max_dollars=10_000, log=lambda m: None,
+                             cfgs=rm.planned_cfgs(mode, jobs))
+    assert "gpu" not in est and "token_cost" not in est
+    assert est == rm.preflight_check(base, n, waves=waves, max_dollars=10_000, log=lambda m: None)
+    with pytest.raises(ConfigDriftError, match="gpu_track"):  # a qwen arm cannot sneak into an API-model suite
+        plan_suite(s, [36], [0], ["qwen_dream_lora"])
+
+
+def test_lora_preflight_adds_modal_gpu_serving_and_training():
+    path = str(LORA_CONFIG)
+    ps, ss = rm.resolve_targets(path)
+    mode, base, _, jobs, waves = rm.plan_launch(path, ps, ss, [], [])
+    lines: list[str] = []
+    est = rm.preflight_check(base, len(jobs), waves=waves, log=lines.append, cfgs=rm.planned_cfgs(mode, jobs),
+                             env_model=QWEN)
+    rate = GPU_HOURLY_USD["L40S"]
+    assert est["token_cost"] == 0
+    assert est["gpu"]["serving"] == pytest.approx((3 * 1.0 + 0.25) * rate, abs=1e-4)
+    assert est["gpu"]["trainings_max"] == 2  # only qwen_dream_lora trains
+    assert est["gpu"]["training"] == pytest.approx(2 * 15 / 60 * rate, abs=1e-4)
+    assert est["cost"] == pytest.approx(est["gpu"]["serving"] + est["gpu"]["training"], abs=1e-3)
+    assert est["cost"] < 10 and est["cap"] == 10
+    text = "\n".join(lines)
+    assert "GPU serving" in text and "GPU training" in text and "ESTIMATED" in text and "pre-flight OK" in text
+    nocap = base.model_copy(update={"max_dollars": None})
+    est2 = rm.preflight_check(nocap, len(jobs), log=lambda m: None, cfgs=rm.planned_cfgs(mode, jobs))
+    assert est2["cap"] == 10 and est2["cap_source"] == "gpu track default"
+    with pytest.raises(rm.PreflightRefused, match="exceeds the cap"):
+        rm.preflight_check(base, len(jobs), max_dollars=1, log=lambda m: None, cfgs=rm.planned_cfgs(mode, jobs))
+    h100 = base.model_copy(update={"serve": base.serve.model_copy(update={"gpu": "H100:2"})})
+    big = rm.preflight_check(h100, 3, max_dollars=1000, log=lambda m: None)
+    assert big["gpu"]["serve_rate_per_hour"] == pytest.approx(2 * GPU_HOURLY_USD["H100"])
+    assert big["gpu"]["trainings_max"] == 0  # no cfgs: every run is the base (lora_train false)
+    weird = base.model_copy(update={"serve": base.serve.model_copy(update={"gpu": "TPU-v9"})})
+    with pytest.raises(rm.PreflightRefused, match="no GPU rate"):
+        rm.preflight_check(weird, 3, max_dollars=1000, log=lambda m: None)
+    assert gpu_rate_per_hour("L40S") == rate and gpu_rate_per_hour("nope:1") is None and gpu_rate_per_hour(None) is None
+    assert gpu_dollars("L40S:1", 3600) == pytest.approx(rate) and gpu_dollars("L40S:1", None) is None
+
+
+def test_vllm_adapter_loader_uses_the_runtime_lora_endpoints():
+    from urllib import error as urlerror
+
+    sent: list[tuple[str, dict, str]] = []
+    replies = [404, 404, 200]
+
+    class _R:
+        def __init__(self, status):
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"ok"
+
+    def opener(req, timeout):
+        sent.append((req.full_url, json.loads(req.data), req.get_header("Authorization")))
+        status = replies.pop(0) if replies else 200
+        if status != 200:
+            raise urlerror.HTTPError(req.full_url, status, "no adapter", {}, None)
+        return _R(status)
+
+    waits: list[float] = []
+    ld = VLLMAdapterLoader("https://h.modal.run/v1/", "k", retries=3, retry_wait_s=1.5, sleep_fn=waits.append,
+                           opener=opener)
+    ld.load("se-abc")
+    assert sent[-1] == ("https://h.modal.run/v1/load_lora_adapter",
+                        {"lora_name": "se-abc", "lora_path": "/adapters/se-abc"}, "Bearer k")
+    assert len(sent) == 3 and waits == [1.5, 1.5]  # retried while the volume reload caught up
+    ld.unload("se-abc")
+    assert sent[-1][0].endswith("/v1/unload_lora_adapter") and sent[-1][1] == {"lora_name": "se-abc"}
+    replies[:] = [404] * 10
+    with pytest.raises(AdapterLoadError):
+        ld.load("se-missing")
+    replies[:] = [401]
+    with pytest.raises(AdapterLoadError, match="refused"):
+        ld.load("se-x")
+    assert server_root("http://x:8000/v1") == "http://x:8000" and server_root("http://x") == "http://x"

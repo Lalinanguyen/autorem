@@ -15,6 +15,16 @@ completion_tokens). Every charged call, including a discarded overshooting one, 
 `calls` (role, prompt, completion, cached, reasoning); `usage_breakdown()` aggregates them per
 role, and `usage_since(i)` sums calls[i:] for the per-line JSONL fields (harness/logging.py
 USAGE_FIELDS).
+
+Training charge (the Qwen + LoRA track, sleep/lora.py): a LoRA fine-tune is not an LLM call, so it
+never goes through LLMClient, but its tokens still draw from this one total so the matched-budget
+comparison stays honest. `check_training(tokens)` / `charge_training(tokens)` mirror rules 1 and 2:
+before the job, BudgetExhausted if nothing remains (the caller additionally skips a job whose
+estimate does not fit); after it, the trained tokens (example tokens x epochs) are added to the role's
+token total (sleep by default) and an overshoot raises BudgetExhausted so the adapter is discarded.
+Training is kept OUT of `calls` / `usage_breakdown()` (those are API usage, which is what gets
+priced); it has its own ledger `training` and counters `training_tokens` / `training_runs`, which
+`snapshot()` reports only once a training was charged (runs without training are unchanged).
 """
 
 from __future__ import annotations
@@ -41,6 +51,9 @@ class Budget:
         self.sleep_calls = 0
         self.discarded_calls = 0  # calls charged but whose response was withheld
         self.calls: list[dict] = []  # per-call usage ledger (see the module docstring)
+        self.training: list[dict] = []  # per-training ledger (charge_training; not API usage)
+        self.training_tokens = 0
+        self.training_runs = 0
         self._lock = threading.Lock()  # background sleep (task 7) will charge from another thread
 
     @property
@@ -92,6 +105,38 @@ class Budget:
                     f"{role} call pushed usage to {self.used}/{self.total_tokens}; response discarded"
                 )
 
+    def check_training(self, tokens: int) -> None:
+        """Before a training job: BudgetExhausted if nothing remains (rule 1). Refusing a job whose
+        estimate exceeds `remaining` is the caller's decision (sleep/lora.py skips it)."""
+        if int(tokens) < 0:
+            raise ValueError("token counts must be non-negative")
+        self.check()
+
+    def charge_training(self, tokens: int, *, role: Role = "sleep", meta: dict | None = None) -> None:
+        """After a training job: charge `tokens` (example tokens x epochs) to `role` (rule 2).
+
+        Not an LLM call: `calls` and the per-role call counters are untouched. An overshoot is
+        recorded (`discarded_calls` += 1, like a discarded response) and raises BudgetExhausted:
+        the caller must then discard the trained adapter."""
+        if role not in ("agent", "sleep"):
+            raise ValueError(f"unknown role {role!r}")
+        n = int(tokens)
+        if n < 0:
+            raise ValueError("token counts must be non-negative")
+        with self._lock:
+            self.training.append({"role": role, "tokens": n, **(meta or {})})
+            self.training_tokens += n
+            self.training_runs += 1
+            if role == "agent":
+                self.agent_tokens += n
+            else:
+                self.sleep_tokens += n
+            if self.used > self.total_tokens:
+                self.discarded_calls += 1
+                raise BudgetExhausted(
+                    f"training ({n} tokens) pushed usage to {self.used}/{self.total_tokens}; adapter discarded"
+                )
+
     def usage_since(self, start: int = 0) -> dict:
         """Sums over calls[start:]: {"calls", prompt/completion/cached/reasoning tokens}.
 
@@ -110,7 +155,7 @@ class Budget:
                 "total": _aggregate(calls)}
 
     def snapshot(self) -> dict:
-        return {
+        snap = {
             "total_tokens": self.total_tokens,
             "used": self.used,
             "agent_tokens": self.agent_tokens,
@@ -120,6 +165,10 @@ class Budget:
             "overshoot": self.overshoot,
             "discarded_calls": self.discarded_calls,
         }
+        if self.training_runs:  # only runs that trained carry these (others stay byte-identical)
+            snap["training_tokens"] = self.training_tokens
+            snap["training_runs"] = self.training_runs
+        return snap
 
 
 def _aggregate(calls: list[dict]) -> dict:
