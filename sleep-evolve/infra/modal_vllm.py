@@ -18,6 +18,13 @@ infra/modal_train.py (mounted from the sleep-evolve-adapters volume) and redeplo
 The adapter is then reachable as LLM_MODEL=<adapter_id>; the base model still
 answers at its own name, so both stay available for champion/challenger runs.
     SERVE_LORA=se-a1b2c3d4 uv run modal deploy infra/modal_vllm.py
+
+Runtime adapter loading (Qwen + LoRA track, sleep/lora.py): SERVE_RUNTIME_LORA=1 starts vLLM with
+--enable-lora and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True, so adapters trained during a run are loaded
+WITHOUT a redeploy via POST /v1/load_lora_adapter (llm/vllm_lora.py). The serving container reloads
+the adapters volume every SERVE_LORA_RELOAD_S seconds (default 30) to see newly committed adapters,
+and is pinned to one container (runtime-loaded adapters live in that one vLLM process).
+    SERVE_CONFIG=configs/lora_qwen.yaml SERVE_RUNTIME_LORA=1 uv run modal deploy infra/modal_vllm.py
 """
 
 from __future__ import annotations
@@ -47,9 +54,14 @@ if modal.is_local():
         # adapter_id of a promoted LoRA checkpoint on the sleep-evolve-adapters
         # volume, or empty. Multiple: "id1,id2".
         "SERVE_LORA": os.environ.get("SERVE_LORA", ""),
+        # "1": runtime LoRA loading (see the module docstring); seconds between adapter-volume reloads
+        "SERVE_RUNTIME_LORA": os.environ.get("SERVE_RUNTIME_LORA", ""),
+        "SERVE_LORA_RELOAD_S": os.environ.get("SERVE_LORA_RELOAD_S", "30"),
     }
 else:  # inside the container: values were baked into the image env at deploy time
     SERVE = {k: os.environ[k] for k in ("SERVE_MODEL", "SERVE_GPU", "SERVE_VLLM_VERSION", "SERVE_MAX_MODEL_LEN", "SERVE_LORA")}
+    SERVE.update({k: os.environ.get(k, d) for k, d in (("SERVE_RUNTIME_LORA", ""), ("SERVE_LORA_RELOAD_S", "30"))})
+RUNTIME_LORA = SERVE["SERVE_RUNTIME_LORA"] == "1"
 
 app = modal.App(APP_NAME)
 image = (
@@ -71,6 +83,7 @@ adapters_volume = modal.Volume.from_name("sleep-evolve-adapters", create_if_miss
     volumes={"/root/.cache/huggingface": hf_cache, "/root/.cache/vllm": vllm_cache,
              "/adapters": adapters_volume},
     secrets=[modal.Secret.from_name("sleep-evolve-vllm")],
+    max_containers=1 if RUNTIME_LORA else None,
 )
 @modal.concurrent(max_inputs=32)
 @modal.web_server(port=PORT, startup_timeout=20 * MINUTES)
@@ -91,4 +104,28 @@ def serve():
             "--lora-modules",
             *[f"{a}=/adapters/{a}" for a in lora_ids],
         ]
-    subprocess.Popen(cmd)
+    env = None
+    if RUNTIME_LORA:
+        if not lora_ids:
+            cmd.append("--enable-lora")
+        env = {**os.environ, "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True"}
+        _start_adapter_reloader(float(os.environ.get("SERVE_LORA_RELOAD_S", "30")))
+    subprocess.Popen(cmd, env=env)
+
+
+def _start_adapter_reloader(every_s: float) -> None:
+    """Background thread: reload the adapters volume so adapters committed by modal_train.py after
+    this container started become visible to /v1/load_lora_adapter. Reload errors are ignored
+    (e.g. a file still open); the next tick retries."""
+    import threading
+    import time
+
+    def loop():
+        while True:
+            time.sleep(max(5.0, every_s))
+            try:
+                adapters_volume.reload()
+            except Exception as e:  # noqa: BLE001 - keep serving whatever happens
+                print(f"adapters volume reload failed: {e}", flush=True)
+
+    threading.Thread(target=loop, daemon=True).start()
